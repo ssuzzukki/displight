@@ -1,0 +1,1591 @@
+import importlib
+import inspect
+import pkgutil
+import socket
+import threading
+import traceback
+import tkinter as tk
+
+from dataclasses import dataclass
+from tkinter import messagebox, ttk
+
+from . import fixtures
+from .fixtures._base import VirtualLightBase
+
+
+# ============================================================
+# 基本設定
+# ============================================================
+
+ARTNET_PORT = 6454
+DMX_CHANNEL_COUNT = 512
+
+MONITOR_UPDATE_INTERVAL_MS = 200
+FIXTURE_UPDATE_INTERVAL_MS = 16
+
+
+# ============================================================
+# DMXデータ共有
+# ============================================================
+
+class DmxState:
+    """
+    Art-Netから受信したDMXデータを保持する。
+
+    サーバーと仮想照明は、このオブジェクトを直接参照する。
+    TCPやJSONによる内部通信は行わない。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._universes = {}
+
+    def update_universe(self, universe, data):
+        """
+        UniverseのDMXデータを更新する。
+        """
+
+        normalized = bytearray(DMX_CHANNEL_COUNT)
+
+        copy_length = min(
+            len(data),
+            DMX_CHANNEL_COUNT,
+        )
+
+        normalized[:copy_length] = data[:copy_length]
+
+        with self._lock:
+            self._universes[universe] = normalized
+
+    def get_universe(self, universe):
+        """
+        指定Universeの512チャンネルをコピーして返す。
+        """
+
+        with self._lock:
+            data = self._universes.get(universe)
+
+            if data is None:
+                return bytearray(DMX_CHANNEL_COUNT)
+
+            return data.copy()
+
+    def get_channels(
+        self,
+        universe,
+        start_address,
+        channel_count,
+    ):
+        """
+        指定した開始アドレスから必要なチャンネルを取得する。
+
+        start_addressはDMXと同じ1始まり。
+        """
+
+        data = self.get_universe(universe)
+
+        first_index = start_address - 1
+        last_index = first_index + channel_count
+
+        return list(data[first_index:last_index])
+
+
+# ============================================================
+# Art-Net受信
+# ============================================================
+
+class ArtNetReceiver(threading.Thread):
+    """
+    UDP 6454番ポートでArtDMXパケットを受信する。
+    """
+
+    daemon = True
+
+    def __init__(
+        self,
+        dmx_state,
+        status_callback=None,
+    ):
+        super().__init__()
+
+        self.dmx_state = dmx_state
+        self.status_callback = status_callback
+
+        self.running = False
+        self.socket = None
+
+    def report_status(self, text):
+        if self.status_callback is not None:
+            self.status_callback(text)
+
+    def run(self):
+        self.running = True
+
+        try:
+            self.socket = socket.socket(
+                socket.AF_INET,
+                socket.SOCK_DGRAM,
+            )
+
+            self.socket.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_REUSEADDR,
+                1,
+            )
+
+            self.socket.bind(
+                ("0.0.0.0", ARTNET_PORT)
+            )
+
+            self.socket.settimeout(0.5)
+
+            self.report_status(
+                f"Art-Net受信中: UDP {ARTNET_PORT}"
+            )
+
+            while self.running:
+                try:
+                    packet, source = self.socket.recvfrom(2048)
+
+                except socket.timeout:
+                    continue
+
+                except OSError:
+                    break
+
+                self.process_packet(
+                    packet,
+                    source,
+                )
+
+        except OSError as error:
+            self.report_status(
+                f"Art-Net受信エラー: {error}"
+            )
+
+        finally:
+            self.close_socket()
+
+    def process_packet(
+        self,
+        packet,
+        source,
+    ):
+        """
+        ArtDMXパケットを解析してDmxStateへ渡す。
+        """
+
+        if len(packet) < 18:
+            return
+
+        if packet[:8] != b"Art-Net\x00":
+            return
+
+        opcode = (
+            packet[8]
+            | packet[9] << 8
+        )
+
+        # ArtDMXのOpCodeは0x5000。
+        if opcode != 0x5000:
+            return
+
+        sub_uni = packet[14]
+        net = packet[15] & 0x7F
+
+        # Art-Net Port-Address。
+        universe = (
+            net << 8
+        ) | sub_uni
+
+        data_length = (
+            packet[16] << 8
+        ) | packet[17]
+
+        data_length = min(
+            data_length,
+            DMX_CHANNEL_COUNT,
+        )
+
+        dmx_data = packet[
+            18:18 + data_length
+        ]
+
+        self.dmx_state.update_universe(
+            universe,
+            dmx_data,
+        )
+
+    def stop(self):
+        self.running = False
+        self.close_socket()
+
+    def close_socket(self):
+        if self.socket is None:
+            return
+
+        try:
+            self.socket.close()
+
+        except OSError:
+            pass
+
+        self.socket = None
+
+
+# ============================================================
+# プラグイン情報
+# ============================================================
+
+@dataclass
+class FixturePlugin:
+    """
+    読み込んだ照明プラグインの情報。
+    """
+
+    name: str
+    fixture_class: type
+    module_name: str
+    channel_count: int
+    description: str
+
+
+# ============================================================
+# プラグイン読み込み
+# ============================================================
+
+class FixtureLoader:
+    """
+    fixturesパッケージから照明プラグインを検索する。
+
+    _base.pyや__init__.pyなど、名前が_で始まるものは
+    照明として読み込まない。
+    """
+
+    def __init__(self):
+        self.plugins = {}
+        self.errors = []
+
+    def discover(self):
+        """
+        fixtures内の照明を検索して登録する。
+        """
+
+        self.plugins.clear()
+        self.errors.clear()
+
+        prefix = fixtures.__name__ + "."
+
+        for module_information in pkgutil.iter_modules(
+            fixtures.__path__,
+            prefix,
+        ):
+            module_name = module_information.name
+            short_name = module_name.rsplit(".", 1)[-1]
+
+            # _base.pyなどを除外する。
+            if short_name.startswith("_"):
+                continue
+
+            try:
+                module = importlib.import_module(
+                    module_name
+                )
+
+                # すでに読み込まれている場合も、
+                # Reloadボタンで変更内容を反映させる。
+                module = importlib.reload(module)
+
+                self.register_module(
+                    module,
+                    module_name,
+                )
+
+            except Exception:
+                self.errors.append(
+                    {
+                        "module": module_name,
+                        "error": traceback.format_exc(),
+                    }
+                )
+
+        return self.plugins
+
+    def register_module(
+        self,
+        module,
+        module_name,
+    ):
+        """
+        モジュールに定義されたLightクラスを検証する。
+        """
+
+        fixture_class = getattr(
+            module,
+            "Light",
+            None,
+        )
+
+        if fixture_class is None:
+            raise RuntimeError(
+                "Lightクラスが定義されていません。"
+            )
+
+        if not inspect.isclass(fixture_class):
+            raise RuntimeError(
+                "Lightはクラスである必要があります。"
+            )
+
+        if not issubclass(
+            fixture_class,
+            VirtualLightBase,
+        ):
+            raise RuntimeError(
+                "LightクラスはVirtualLightBaseを"
+                "継承する必要があります。"
+            )
+
+        if fixture_class is VirtualLightBase:
+            raise RuntimeError(
+                "VirtualLightBase自体は登録できません。"
+            )
+
+        fixture_name = str(
+            fixture_class.LIGHT_NAME
+        ).strip()
+
+        channel_count = int(
+            fixture_class.CHANNEL_COUNT
+        )
+
+        description = str(
+            getattr(
+                fixture_class,
+                "DESCRIPTION",
+                "",
+            )
+        ).strip()
+
+        if not fixture_name:
+            raise RuntimeError(
+                "LIGHT_NAMEが空です。"
+            )
+
+        if not 1 <= channel_count <= DMX_CHANNEL_COUNT:
+            raise RuntimeError(
+                "CHANNEL_COUNTは1～512で"
+                "指定してください。"
+            )
+
+        if fixture_name in self.plugins:
+            existing = self.plugins[fixture_name]
+
+            raise RuntimeError(
+                "LIGHT_NAMEが重複しています。\n"
+                f"名前: {fixture_name}\n"
+                f"既存: {existing.module_name}\n"
+                f"重複: {module_name}"
+            )
+
+        self.plugins[fixture_name] = FixturePlugin(
+            name=fixture_name,
+            fixture_class=fixture_class,
+            module_name=module_name,
+            channel_count=channel_count,
+            description=description,
+        )
+
+
+# ============================================================
+# 仮想照明ウィンドウ
+# ============================================================
+
+class FixtureWindow:
+    """
+    1台分の仮想照明ウィンドウ。
+    """
+
+    def __init__(
+        self,
+        application,
+        plugin,
+        universe,
+        address,
+        fixture_id,
+    ):
+        self.application = application
+        self.dmx_state = application.dmx_state
+
+        self.plugin = plugin
+        self.fixture_id = fixture_id
+
+        self.universe = universe
+        self.address = address
+
+        self.running = True
+        self.fullscreen = False
+        self.error_reported = False
+
+        # 照明プラグインのインスタンス。
+        self.fixture = plugin.fixture_class()
+
+        self.window = tk.Toplevel(
+            application.root
+        )
+
+        self.window.title(
+            f"{plugin.name} #{fixture_id}"
+        )
+
+        self.window.geometry("800x600")
+        self.window.minsize(320, 240)
+
+        self.window.protocol(
+            "WM_DELETE_WINDOW",
+            self.close,
+        )
+
+        self.window.bind(
+            "<F11>",
+            self.enter_fullscreen,
+        )
+
+        self.window.bind(
+            "<Escape>",
+            self.exit_fullscreen,
+        )
+
+        self.create_widgets()
+
+        # プラグインの初期化処理。
+        self.fixture.on_create(
+            self.preview_canvas
+        )
+
+        self.refresh_fixture()
+
+    def create_widgets(self):
+        self.notebook = ttk.Notebook(
+            self.window
+        )
+
+        self.notebook.pack(
+            fill="both",
+            expand=True,
+        )
+
+        self.fixture_tab = ttk.Frame(
+            self.notebook
+        )
+
+        self.settings_tab = ttk.Frame(
+            self.notebook
+        )
+
+        self.notebook.add(
+            self.fixture_tab,
+            text="Light",
+        )
+
+        self.notebook.add(
+            self.settings_tab,
+            text="Settings",
+        )
+
+        self.preview_canvas = tk.Canvas(
+            self.fixture_tab,
+            bg="black",
+            highlightthickness=0,
+            borderwidth=0,
+        )
+
+        self.preview_canvas.pack(
+            fill="both",
+            expand=True,
+        )
+
+        self.create_settings_tab()
+
+        self.fullscreen_canvas = tk.Canvas(
+            self.window,
+            bg="black",
+            highlightthickness=0,
+            borderwidth=0,
+        )
+
+    def create_settings_tab(self):
+        form = ttk.Frame(
+            self.settings_tab,
+            padding=20,
+        )
+
+        form.pack(
+            anchor="nw"
+        )
+
+        ttk.Label(
+            form,
+            text="Light type",
+        ).grid(
+            row=0,
+            column=0,
+            sticky="w",
+            pady=5,
+        )
+
+        ttk.Label(
+            form,
+            text=self.plugin.name,
+        ).grid(
+            row=0,
+            column=1,
+            sticky="w",
+            padx=10,
+            pady=5,
+        )
+
+        ttk.Label(
+            form,
+            text="Universe",
+        ).grid(
+            row=1,
+            column=0,
+            sticky="w",
+            pady=5,
+        )
+
+        self.universe_variable = tk.StringVar(
+            value=str(self.universe)
+        )
+
+        ttk.Entry(
+            form,
+            textvariable=self.universe_variable,
+            width=15,
+        ).grid(
+            row=1,
+            column=1,
+            sticky="w",
+            padx=10,
+            pady=5,
+        )
+
+        ttk.Label(
+            form,
+            text="Start address",
+        ).grid(
+            row=2,
+            column=0,
+            sticky="w",
+            pady=5,
+        )
+
+        self.address_variable = tk.StringVar(
+            value=str(self.address)
+        )
+
+        ttk.Entry(
+            form,
+            textvariable=self.address_variable,
+            width=15,
+        ).grid(
+            row=2,
+            column=1,
+            sticky="w",
+            padx=10,
+            pady=5,
+        )
+
+        ttk.Label(
+            form,
+            text="Channels",
+        ).grid(
+            row=3,
+            column=0,
+            sticky="w",
+            pady=5,
+        )
+
+        ttk.Label(
+            form,
+            text=str(
+                self.plugin.channel_count
+            ),
+        ).grid(
+            row=3,
+            column=1,
+            sticky="w",
+            padx=10,
+            pady=5,
+        )
+
+        ttk.Button(
+            form,
+            text="Apply",
+            command=self.apply_settings,
+        ).grid(
+            row=4,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(15, 5),
+        )
+
+        if self.plugin.description:
+            ttk.Label(
+                form,
+                text=self.plugin.description,
+                wraplength=500,
+                justify="left",
+            ).grid(
+                row=5,
+                column=0,
+                columnspan=2,
+                sticky="w",
+                pady=(15, 5),
+            )
+
+        ttk.Label(
+            form,
+            text=(
+                "F11: フルスクリーン\n"
+                "Esc: フルスクリーン解除"
+            ),
+        ).grid(
+            row=6,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(15, 5),
+        )
+
+    def apply_settings(self):
+        try:
+            universe = int(
+                self.universe_variable.get()
+            )
+
+            address = int(
+                self.address_variable.get()
+            )
+
+        except ValueError:
+            messagebox.showerror(
+                "入力エラー",
+                "UniverseとStart addressは"
+                "整数で指定してください。",
+                parent=self.window,
+            )
+
+            return
+
+        if not 0 <= universe <= 32767:
+            messagebox.showerror(
+                "入力エラー",
+                "Universeは0～32767で"
+                "指定してください。",
+                parent=self.window,
+            )
+
+            return
+
+        if not self.application.validate_address(
+            address,
+            self.plugin.channel_count,
+            self.window,
+        ):
+            return
+
+        self.universe = universe
+        self.address = address
+        self.error_reported = False
+
+        self.application.refresh_fixture_list()
+
+    def refresh_fixture(self):
+        if not self.running:
+            return
+
+        try:
+            if not self.window.winfo_exists():
+                return
+
+            dmx_data = self.dmx_state.get_channels(
+                self.universe,
+                self.address,
+                self.plugin.channel_count,
+            )
+
+            self.fixture.process_channels(
+                dmx_data,
+                self.preview_canvas,
+            )
+
+            if self.fullscreen:
+                self.fixture.process_channels(
+                    dmx_data,
+                    self.fullscreen_canvas,
+                )
+
+            self.error_reported = False
+
+        except tk.TclError:
+            return
+
+        except Exception as error:
+            if not self.error_reported:
+                self.application.set_status(
+                    f"{self.plugin.name}の描画エラー: "
+                    f"{error}"
+                )
+
+                self.error_reported = True
+
+        try:
+            self.window.after(
+                FIXTURE_UPDATE_INTERVAL_MS,
+                self.refresh_fixture,
+            )
+
+        except tk.TclError:
+            pass
+
+    def enter_fullscreen(
+        self,
+        event=None,
+    ):
+        if self.fullscreen:
+            return
+
+        self.fullscreen = True
+        self.notebook.pack_forget()
+
+        self.fullscreen_canvas.pack(
+            fill="both",
+            expand=True,
+        )
+
+        self.window.attributes(
+            "-fullscreen",
+            True,
+        )
+
+    def exit_fullscreen(
+        self,
+        event=None,
+    ):
+        if not self.fullscreen:
+            return
+
+        self.fullscreen = False
+
+        self.window.attributes(
+            "-fullscreen",
+            False,
+        )
+
+        self.fullscreen_canvas.pack_forget()
+
+        self.notebook.pack(
+            fill="both",
+            expand=True,
+        )
+
+    def focus(self):
+        self.window.deiconify()
+        self.window.lift()
+        self.window.focus_force()
+
+    def close(self):
+        if not self.running:
+            return
+
+        self.running = False
+
+        try:
+            self.fixture.on_close()
+
+        except Exception:
+            pass
+
+        self.application.remove_fixture(
+            self
+        )
+
+        try:
+            self.window.destroy()
+
+        except tk.TclError:
+            pass
+
+
+# ============================================================
+# メインアプリケーション
+# ============================================================
+
+class DisplightApplication:
+    def __init__(self):
+        self.root = tk.Tk()
+
+        self.root.title(
+            "Displight"
+        )
+
+        self.root.geometry(
+            "950x650"
+        )
+
+        self.root.minsize(
+            700,
+            500,
+        )
+
+        self.root.protocol(
+            "WM_DELETE_WINDOW",
+            self.close,
+        )
+
+        self.dmx_state = DmxState()
+
+        self.fixture_loader = FixtureLoader()
+        self.plugins = {}
+
+        self.open_fixtures = []
+        self.next_fixture_id = 1
+
+        self.status_variable = tk.StringVar(
+            value="起動中..."
+        )
+
+        self.create_widgets()
+        self.reload_plugins()
+
+        self.artnet_receiver = ArtNetReceiver(
+            self.dmx_state,
+            self.set_status_threadsafe,
+        )
+
+        self.artnet_receiver.start()
+
+        self.refresh_monitor()
+
+    def create_widgets(self):
+        self.notebook = ttk.Notebook(
+            self.root
+        )
+
+        self.notebook.pack(
+            fill="both",
+            expand=True,
+        )
+
+        self.fixtures_tab = ttk.Frame(
+            self.notebook
+        )
+
+        self.monitor_tab = ttk.Frame(
+            self.notebook
+        )
+
+        self.add_tab = ttk.Frame(
+            self.notebook
+        )
+
+        self.notebook.add(
+            self.fixtures_tab,
+            text="Fixtures",
+        )
+
+        self.notebook.add(
+            self.monitor_tab,
+            text="Monitor",
+        )
+
+        self.notebook.add(
+            self.add_tab,
+            text="Add",
+        )
+
+        self.create_fixtures_tab()
+        self.create_monitor_tab()
+        self.create_add_tab()
+
+        ttk.Label(
+            self.root,
+            textvariable=self.status_variable,
+            anchor="w",
+        ).pack(
+            fill="x",
+            padx=8,
+            pady=4,
+        )
+
+    def create_fixtures_tab(self):
+        columns = (
+            "id",
+            "type",
+            "universe",
+            "address",
+            "channels",
+        )
+
+        self.fixture_tree = ttk.Treeview(
+            self.fixtures_tab,
+            columns=columns,
+            show="headings",
+        )
+
+        headings = {
+            "id": "ID",
+            "type": "Type",
+            "universe": "Universe",
+            "address": "Address",
+            "channels": "Channels",
+        }
+
+        widths = {
+            "id": 60,
+            "type": 230,
+            "universe": 100,
+            "address": 100,
+            "channels": 100,
+        }
+
+        for column in columns:
+            self.fixture_tree.heading(
+                column,
+                text=headings[column],
+            )
+
+            self.fixture_tree.column(
+                column,
+                width=widths[column],
+                anchor="center",
+            )
+
+        self.fixture_tree.pack(
+            fill="both",
+            expand=True,
+            padx=10,
+            pady=(10, 5),
+        )
+
+        self.fixture_tree.bind(
+            "<Double-1>",
+            lambda event: (
+                self.open_selected_fixture()
+            ),
+        )
+
+        button_frame = ttk.Frame(
+            self.fixtures_tab
+        )
+
+        button_frame.pack(
+            fill="x",
+            padx=10,
+            pady=(5, 10),
+        )
+
+        ttk.Button(
+            button_frame,
+            text="Open",
+            command=self.open_selected_fixture,
+        ).pack(
+            side="left",
+            padx=(0, 5),
+        )
+
+        ttk.Button(
+            button_frame,
+            text="Remove",
+            command=self.remove_selected_fixture,
+        ).pack(
+            side="left",
+        )
+
+    def create_monitor_tab(self):
+        control_frame = ttk.Frame(
+            self.monitor_tab
+        )
+
+        control_frame.pack(
+            fill="x",
+            padx=10,
+            pady=10,
+        )
+
+        ttk.Label(
+            control_frame,
+            text="Universe",
+        ).pack(
+            side="left"
+        )
+
+        self.monitor_universe_variable = (
+            tk.StringVar(value="0")
+        )
+
+        ttk.Entry(
+            control_frame,
+            textvariable=(
+                self.monitor_universe_variable
+            ),
+            width=12,
+        ).pack(
+            side="left",
+            padx=8,
+        )
+
+        self.monitor_text = tk.Text(
+            self.monitor_tab,
+            font=("Consolas", 10),
+            wrap="none",
+        )
+
+        self.monitor_text.pack(
+            fill="both",
+            expand=True,
+            padx=10,
+            pady=(0, 10),
+        )
+
+    def create_add_tab(self):
+        add_frame = ttk.Frame(
+            self.add_tab,
+            padding=24,
+        )
+
+        add_frame.pack(
+            anchor="nw"
+        )
+
+        ttk.Label(
+            add_frame,
+            text="Virtual light type",
+        ).grid(
+            row=0,
+            column=0,
+            sticky="w",
+            pady=6,
+        )
+
+        self.fixture_type_variable = (
+            tk.StringVar()
+        )
+
+        self.fixture_type_combobox = ttk.Combobox(
+            add_frame,
+            textvariable=(
+                self.fixture_type_variable
+            ),
+            state="readonly",
+            width=32,
+        )
+
+        self.fixture_type_combobox.grid(
+            row=0,
+            column=1,
+            sticky="w",
+            padx=12,
+            pady=6,
+        )
+
+        self.fixture_type_combobox.bind(
+            "<<ComboboxSelected>>",
+            self.update_plugin_description,
+        )
+
+        ttk.Label(
+            add_frame,
+            text="Universe",
+        ).grid(
+            row=1,
+            column=0,
+            sticky="w",
+            pady=6,
+        )
+
+        self.add_universe_variable = (
+            tk.StringVar(value="0")
+        )
+
+        ttk.Entry(
+            add_frame,
+            textvariable=(
+                self.add_universe_variable
+            ),
+            width=12,
+        ).grid(
+            row=1,
+            column=1,
+            sticky="w",
+            padx=12,
+            pady=6,
+        )
+
+        ttk.Label(
+            add_frame,
+            text="Start address",
+        ).grid(
+            row=2,
+            column=0,
+            sticky="w",
+            pady=6,
+        )
+
+        self.add_address_variable = (
+            tk.StringVar(value="1")
+        )
+
+        ttk.Entry(
+            add_frame,
+            textvariable=(
+                self.add_address_variable
+            ),
+            width=12,
+        ).grid(
+            row=2,
+            column=1,
+            sticky="w",
+            padx=12,
+            pady=6,
+        )
+
+        ttk.Button(
+            add_frame,
+            text="Add virtual light",
+            command=self.add_fixture,
+        ).grid(
+            row=3,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(18, 5),
+        )
+
+        ttk.Button(
+            add_frame,
+            text="Reload plugins",
+            command=self.reload_plugins,
+        ).grid(
+            row=4,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=5,
+        )
+
+        self.plugin_description_variable = (
+            tk.StringVar()
+        )
+
+        ttk.Label(
+            add_frame,
+            textvariable=(
+                self.plugin_description_variable
+            ),
+            wraplength=550,
+            justify="left",
+        ).grid(
+            row=5,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(15, 5),
+        )
+
+    def reload_plugins(self):
+        """
+        fixturesフォルダから照明を再検索する。
+        """
+
+        self.plugins = (
+            self.fixture_loader.discover()
+        )
+
+        names = sorted(
+            self.plugins.keys()
+        )
+
+        self.fixture_type_combobox[
+            "values"
+        ] = names
+
+        current = (
+            self.fixture_type_variable.get()
+        )
+
+        if current not in self.plugins:
+            if names:
+                self.fixture_type_variable.set(
+                    names[0]
+                )
+
+            else:
+                self.fixture_type_variable.set(
+                    ""
+                )
+
+        self.update_plugin_description()
+
+        error_count = len(
+            self.fixture_loader.errors
+        )
+
+        if error_count:
+            self.set_status(
+                f"{len(names)}個の照明を読み込み、"
+                f"{error_count}個でエラーが発生しました。"
+            )
+
+            self.show_plugin_errors()
+
+        else:
+            self.set_status(
+                f"{len(names)}個の照明を"
+                "読み込みました。"
+            )
+
+    def show_plugin_errors(self):
+        error_messages = []
+
+        for information in self.fixture_loader.errors:
+            error_messages.append(
+                f"モジュール: "
+                f"{information['module']}\n\n"
+                f"{information['error']}"
+            )
+
+        messagebox.showwarning(
+            "Plugin loading error",
+            "\n\n".join(error_messages),
+            parent=self.root,
+        )
+
+    def update_plugin_description(
+        self,
+        event=None,
+    ):
+        name = (
+            self.fixture_type_variable.get()
+        )
+
+        plugin = self.plugins.get(name)
+
+        if plugin is None:
+            self.plugin_description_variable.set(
+                "利用可能な照明プラグインが"
+                "ありません。"
+            )
+
+            return
+
+        description = (
+            plugin.description
+            if plugin.description
+            else "説明はありません。"
+        )
+
+        self.plugin_description_variable.set(
+            f"Channels: {plugin.channel_count}\n"
+            f"Module: {plugin.module_name}\n"
+            f"{description}"
+        )
+
+    def add_fixture(self):
+        fixture_name = (
+            self.fixture_type_variable.get()
+        )
+
+        plugin = self.plugins.get(
+            fixture_name
+        )
+
+        if plugin is None:
+            messagebox.showerror(
+                "追加エラー",
+                "照明を選択してください。",
+                parent=self.root,
+            )
+
+            return
+
+        try:
+            universe = int(
+                self.add_universe_variable.get()
+            )
+
+            address = int(
+                self.add_address_variable.get()
+            )
+
+        except ValueError:
+            messagebox.showerror(
+                "入力エラー",
+                "UniverseとStart addressは"
+                "整数で指定してください。",
+                parent=self.root,
+            )
+
+            return
+
+        if not 0 <= universe <= 32767:
+            messagebox.showerror(
+                "入力エラー",
+                "Universeは0～32767で"
+                "指定してください。",
+                parent=self.root,
+            )
+
+            return
+
+        if not self.validate_address(
+            address,
+            plugin.channel_count,
+            self.root,
+        ):
+            return
+
+        try:
+            fixture_window = FixtureWindow(
+                application=self,
+                plugin=plugin,
+                universe=universe,
+                address=address,
+                fixture_id=self.next_fixture_id,
+            )
+
+        except Exception as error:
+            messagebox.showerror(
+                "照明生成エラー",
+                f"{error}\n\n"
+                f"{traceback.format_exc()}",
+                parent=self.root,
+            )
+
+            return
+
+        self.next_fixture_id += 1
+
+        self.open_fixtures.append(
+            fixture_window
+        )
+
+        self.refresh_fixture_list()
+
+    def validate_address(
+        self,
+        address,
+        channel_count,
+        parent,
+    ):
+        if not 1 <= address <= DMX_CHANNEL_COUNT:
+            messagebox.showerror(
+                "入力エラー",
+                "Start addressは1～512で"
+                "指定してください。",
+                parent=parent,
+            )
+
+            return False
+
+        last_address = (
+            address
+            + channel_count
+            - 1
+        )
+
+        if last_address > DMX_CHANNEL_COUNT:
+            messagebox.showerror(
+                "入力エラー",
+                f"この照明は{channel_count}チャンネル"
+                "使用します。\n"
+                f"最終アドレスが{last_address}になるため、"
+                "512を超えています。",
+                parent=parent,
+            )
+
+            return False
+
+        return True
+
+    def refresh_fixture_list(self):
+        for item in self.fixture_tree.get_children():
+            self.fixture_tree.delete(item)
+
+        for fixture_window in self.open_fixtures:
+            self.fixture_tree.insert(
+                "",
+                "end",
+                iid=str(
+                    fixture_window.fixture_id
+                ),
+                values=(
+                    fixture_window.fixture_id,
+                    fixture_window.plugin.name,
+                    fixture_window.universe,
+                    fixture_window.address,
+                    fixture_window.plugin.channel_count,
+                ),
+            )
+
+    def get_selected_fixture(self):
+        selection = (
+            self.fixture_tree.selection()
+        )
+
+        if not selection:
+            return None
+
+        fixture_id = int(
+            selection[0]
+        )
+
+        for fixture_window in self.open_fixtures:
+            if fixture_window.fixture_id == fixture_id:
+                return fixture_window
+
+        return None
+
+    def open_selected_fixture(self):
+        fixture_window = (
+            self.get_selected_fixture()
+        )
+
+        if fixture_window is not None:
+            fixture_window.focus()
+
+    def remove_selected_fixture(self):
+        fixture_window = (
+            self.get_selected_fixture()
+        )
+
+        if fixture_window is not None:
+            fixture_window.close()
+
+    def remove_fixture(
+        self,
+        fixture_window,
+    ):
+        if fixture_window in self.open_fixtures:
+            self.open_fixtures.remove(
+                fixture_window
+            )
+
+        if self.root.winfo_exists():
+            self.refresh_fixture_list()
+
+    def refresh_monitor(self):
+        try:
+            universe = int(
+                self.monitor_universe_variable.get()
+            )
+
+        except ValueError:
+            universe = 0
+
+        universe = max(
+            0,
+            min(32767, universe),
+        )
+
+        dmx_data = (
+            self.dmx_state.get_universe(
+                universe
+            )
+        )
+
+        lines = []
+
+        for offset in range(
+            0,
+            DMX_CHANNEL_COUNT,
+            16,
+        ):
+            values = " ".join(
+                f"{value:03d}"
+                for value in dmx_data[
+                    offset:offset + 16
+                ]
+            )
+
+            lines.append(
+                f"{offset + 1:03d}: {values}"
+            )
+
+        self.monitor_text.delete(
+            "1.0",
+            "end",
+        )
+
+        self.monitor_text.insert(
+            "1.0",
+            "\n".join(lines),
+        )
+
+        self.root.after(
+            MONITOR_UPDATE_INTERVAL_MS,
+            self.refresh_monitor,
+        )
+
+    def set_status(
+        self,
+        text,
+    ):
+        self.status_variable.set(
+            text
+        )
+
+    def set_status_threadsafe(
+        self,
+        text,
+    ):
+        try:
+            self.root.after(
+                0,
+                self.set_status,
+                text,
+            )
+
+        except RuntimeError:
+            pass
+
+    def close(self):
+        self.artnet_receiver.stop()
+
+        for fixture_window in list(
+            self.open_fixtures
+        ):
+            fixture_window.running = False
+
+            try:
+                fixture_window.fixture.on_close()
+
+            except Exception:
+                pass
+
+            try:
+                fixture_window.window.destroy()
+
+            except tk.TclError:
+                pass
+
+        self.open_fixtures.clear()
+        self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
+
+
+# ============================================================
+# 起動関数
+# ============================================================
+
+def main():
+    application = DisplightApplication()
+    application.run()
+
+
+if __name__ == "__main__":
+    main()
