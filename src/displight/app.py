@@ -23,6 +23,239 @@ DMX_CHANNEL_COUNT = 512
 MONITOR_UPDATE_INTERVAL_MS = 200
 FIXTURE_UPDATE_INTERVAL_MS = 16
 
+# ============================================================
+# ダークテーマ
+# ============================================================
+
+DARK_BG = "#1e1e1e"
+DARK_SURFACE = "#252526"
+DARK_INPUT = "#303030"
+DARK_BORDER = "#3f3f46"
+
+DARK_FG = "#f0f0f0"
+DARK_MUTED_FG = "#b8b8b8"
+
+DARK_ACCENT = "#0e639c"
+DARK_ACCENT_ACTIVE = "#1177bb"
+
+DARK_SELECTION = "#094771"
+DARK_CANVAS = "#000000"
+
+def configure_dark_theme(root):
+    """
+    Tkinterとttkの表示をダークモードへ固定する。
+    """
+
+    root.configure(
+        background=DARK_BG
+    )
+
+    style = ttk.Style(root)
+
+    # Windows標準テーマは背景色を無視することがあるため、
+    # 色を変更しやすいclamテーマを使用する。
+    style.theme_use("clam")
+
+    style.configure(
+        ".",
+        background=DARK_BG,
+        foreground=DARK_FG,
+        fieldbackground=DARK_INPUT,
+        bordercolor=DARK_BORDER,
+        darkcolor=DARK_BORDER,
+        lightcolor=DARK_BORDER,
+        troughcolor=DARK_SURFACE,
+        selectbackground=DARK_SELECTION,
+        selectforeground=DARK_FG,
+        font=("Segoe UI", 10),
+    )
+
+    style.configure(
+        "TFrame",
+        background=DARK_BG,
+    )
+
+    style.configure(
+        "TLabel",
+        background=DARK_BG,
+        foreground=DARK_FG,
+    )
+
+    style.configure(
+        "TButton",
+        background=DARK_SURFACE,
+        foreground=DARK_FG,
+        bordercolor=DARK_BORDER,
+        focuscolor=DARK_ACCENT,
+        padding=(10, 5),
+    )
+
+    style.map(
+        "TButton",
+        background=[
+            ("pressed", DARK_ACCENT),
+            ("active", DARK_ACCENT_ACTIVE),
+        ],
+        foreground=[
+            ("disabled", DARK_MUTED_FG),
+            ("active", DARK_FG),
+        ],
+    )
+
+    style.configure(
+        "TEntry",
+        fieldbackground=DARK_INPUT,
+        foreground=DARK_FG,
+        insertcolor=DARK_FG,
+        bordercolor=DARK_BORDER,
+        padding=5,
+    )
+
+    style.map(
+        "TEntry",
+        fieldbackground=[
+            ("disabled", DARK_SURFACE),
+            ("readonly", DARK_SURFACE),
+        ],
+        foreground=[
+            ("disabled", DARK_MUTED_FG),
+            ("readonly", DARK_FG),
+        ],
+    )
+
+    style.configure(
+        "TCombobox",
+        fieldbackground=DARK_INPUT,
+        background=DARK_SURFACE,
+        foreground=DARK_FG,
+        arrowcolor=DARK_FG,
+        bordercolor=DARK_BORDER,
+        padding=5,
+    )
+
+    style.map(
+        "TCombobox",
+        fieldbackground=[
+            ("readonly", DARK_INPUT),
+        ],
+        background=[
+            ("readonly", DARK_SURFACE),
+            ("active", DARK_ACCENT_ACTIVE),
+        ],
+        foreground=[
+            ("readonly", DARK_FG),
+        ],
+        selectbackground=[
+            ("readonly", DARK_INPUT),
+        ],
+        selectforeground=[
+            ("readonly", DARK_FG),
+        ],
+    )
+
+    style.configure(
+        "TNotebook",
+        background=DARK_BG,
+        bordercolor=DARK_BORDER,
+        tabmargins=(2, 5, 2, 0),
+    )
+
+    style.configure(
+        "TNotebook.Tab",
+        background=DARK_SURFACE,
+        foreground=DARK_MUTED_FG,
+        padding=(14, 7),
+        bordercolor=DARK_BORDER,
+    )
+
+    style.map(
+        "TNotebook.Tab",
+        background=[
+            ("selected", DARK_ACCENT),
+            ("active", DARK_INPUT),
+        ],
+        foreground=[
+            ("selected", DARK_FG),
+            ("active", DARK_FG),
+        ],
+    )
+
+    style.configure(
+        "Treeview",
+        background=DARK_SURFACE,
+        fieldbackground=DARK_SURFACE,
+        foreground=DARK_FG,
+        bordercolor=DARK_BORDER,
+        rowheight=26,
+    )
+
+    style.map(
+        "Treeview",
+        background=[
+            ("selected", DARK_SELECTION),
+        ],
+        foreground=[
+            ("selected", DARK_FG),
+        ],
+    )
+
+    style.configure(
+        "Treeview.Heading",
+        background=DARK_INPUT,
+        foreground=DARK_FG,
+        bordercolor=DARK_BORDER,
+        relief="flat",
+        padding=(6, 6),
+    )
+
+    style.map(
+        "Treeview.Heading",
+        background=[
+            ("active", DARK_ACCENT),
+        ],
+        foreground=[
+            ("active", DARK_FG),
+        ],
+    )
+
+    style.configure(
+        "Vertical.TScrollbar",
+        background=DARK_SURFACE,
+        troughcolor=DARK_BG,
+        bordercolor=DARK_BORDER,
+        arrowcolor=DARK_FG,
+    )
+
+    style.configure(
+        "Horizontal.TScrollbar",
+        background=DARK_SURFACE,
+        troughcolor=DARK_BG,
+        bordercolor=DARK_BORDER,
+        arrowcolor=DARK_FG,
+    )
+
+    # Comboboxの選択候補はttk.Styleだけでは
+    # 完全に制御できないため、Tkのoption databaseを使う。
+    root.option_add(
+        "*TCombobox*Listbox.background",
+        DARK_INPUT,
+    )
+
+    root.option_add(
+        "*TCombobox*Listbox.foreground",
+        DARK_FG,
+    )
+
+    root.option_add(
+        "*TCombobox*Listbox.selectBackground",
+        DARK_SELECTION,
+    )
+
+    root.option_add(
+        "*TCombobox*Listbox.selectForeground",
+        DARK_FG, 
+    )
+
 
 # ============================================================
 # DMXデータ共有
@@ -433,6 +666,10 @@ class FixtureWindow:
             application.root
         )
 
+        self.window.configure(
+            background=DARK_BG
+        )
+
         self.window.title(
             f"{plugin.name} #{fixture_id}"
         )
@@ -494,7 +731,7 @@ class FixtureWindow:
 
         self.preview_canvas = tk.Canvas(
             self.fixture_tab,
-            bg="black",
+            background=DARK_CANVAS,
             highlightthickness=0,
             borderwidth=0,
         )
@@ -508,7 +745,7 @@ class FixtureWindow:
 
         self.fullscreen_canvas = tk.Canvas(
             self.window,
-            bg="black",
+            background=DARK_CANVAS,
             highlightthickness=0,
             borderwidth=0,
         )
@@ -827,6 +1064,10 @@ class DisplightApplication:
     def __init__(self):
         self.root = tk.Tk()
 
+        configure_dark_theme(
+            self.root
+        )
+
         self.root.title(
             "Displight"
         )
@@ -1041,6 +1282,16 @@ class DisplightApplication:
             self.monitor_tab,
             font=("Consolas", 10),
             wrap="none",
+            background=DARK_SURFACE,
+            foreground=DARK_FG,
+            insertbackground=DARK_FG,
+            selectbackground=DARK_SELECTION,
+            selectforeground=DARK_FG,
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=1,
+            highlightbackground=DARK_BORDER,
+            highlightcolor=DARK_ACCENT,
         )
 
         self.monitor_text.pack(
