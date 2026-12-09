@@ -6,8 +6,10 @@ import threading
 import traceback
 import tkinter as tk
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from tkinter import messagebox, ttk
+from typing import Any
 
 from . import fixtures
 from .fixtures._base import VirtualLightBase
@@ -19,6 +21,7 @@ from .fixtures._base import VirtualLightBase
 
 ARTNET_PORT = 6454
 DMX_CHANNEL_COUNT = 512
+MAX_UNIVERSE = 32767
 
 MONITOR_UPDATE_INTERVAL_MS = 200
 FIXTURE_UPDATE_INTERVAL_MS = 16
@@ -41,7 +44,7 @@ DARK_ACCENT_ACTIVE = "#1177bb"
 DARK_SELECTION = "#094771"
 DARK_CANVAS = "#000000"
 
-def configure_dark_theme(root):
+def configure_dark_theme(root: tk.Misc) -> None:
     """
     Tkinterとttkの表示をダークモードへ固定する。
     """
@@ -269,11 +272,15 @@ class DmxState:
     TCPやJSONによる内部通信は行わない。
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._universes = {}
+        self._universes: dict[int, bytearray] = {}
 
-    def update_universe(self, universe, data):
+    def update_universe(
+        self,
+        universe: int,
+        data: bytes | bytearray,
+    ) -> None:
         """
         UniverseのDMXデータを更新する。
         """
@@ -290,7 +297,7 @@ class DmxState:
         with self._lock:
             self._universes[universe] = normalized
 
-    def get_universe(self, universe):
+    def get_universe(self, universe: int) -> bytearray:
         """
         指定Universeの512チャンネルをコピーして返す。
         """
@@ -305,20 +312,34 @@ class DmxState:
 
     def get_channels(
         self,
-        universe,
-        start_address,
-        channel_count,
-    ):
+        universe: int,
+        start_address: int,
+        channel_count: int,
+    ) -> list[int]:
         """
         指定した開始アドレスから必要なチャンネルを取得する。
 
         start_addressはDMXと同じ1始まり。
         """
 
+        if not 1 <= start_address <= DMX_CHANNEL_COUNT:
+            raise ValueError(
+                "start_addressは1～"
+                f"{DMX_CHANNEL_COUNT}で指定してください。"
+            )
+
+        if channel_count < 0:
+            raise ValueError(
+                "channel_countは0以上で指定してください。"
+            )
+
         data = self.get_universe(universe)
 
         first_index = start_address - 1
-        last_index = first_index + channel_count
+        last_index = min(
+            DMX_CHANNEL_COUNT,
+            first_index + channel_count,
+        )
 
         return list(data[first_index:last_index])
 
@@ -336,49 +357,61 @@ class ArtNetReceiver(threading.Thread):
 
     def __init__(
         self,
-        dmx_state,
-        status_callback=None,
-    ):
+        dmx_state: DmxState,
+        status_callback: Callable[[str], None] | None = None,
+    ) -> None:
         super().__init__()
 
         self.dmx_state = dmx_state
         self.status_callback = status_callback
 
+        self._stop_event = threading.Event()
+        self._socket_lock = threading.Lock()
         self.running = False
-        self.socket = None
+        self.socket: socket.socket | None = None
 
-    def report_status(self, text):
+    def report_status(self, text: str) -> None:
         if self.status_callback is not None:
             self.status_callback(text)
 
-    def run(self):
+    def run(self) -> None:
+        if self._stop_event.is_set():
+            return
+
         self.running = True
 
         try:
-            self.socket = socket.socket(
+            sock = socket.socket(
                 socket.AF_INET,
                 socket.SOCK_DGRAM,
             )
 
-            self.socket.setsockopt(
+            with self._socket_lock:
+                if self._stop_event.is_set():
+                    sock.close()
+                    return
+
+                self.socket = sock
+
+            sock.setsockopt(
                 socket.SOL_SOCKET,
                 socket.SO_REUSEADDR,
                 1,
             )
 
-            self.socket.bind(
+            sock.bind(
                 ("0.0.0.0", ARTNET_PORT)
             )
 
-            self.socket.settimeout(0.5)
+            sock.settimeout(0.5)
 
             self.report_status(
                 f"Art-Net受信中: UDP {ARTNET_PORT}"
             )
 
-            while self.running:
+            while not self._stop_event.is_set():
                 try:
-                    packet, source = self.socket.recvfrom(2048)
+                    packet, source = sock.recvfrom(2048)
 
                 except socket.timeout:
                     continue
@@ -392,18 +425,20 @@ class ArtNetReceiver(threading.Thread):
                 )
 
         except OSError as error:
-            self.report_status(
-                f"Art-Net受信エラー: {error}"
-            )
+            if not self._stop_event.is_set():
+                self.report_status(
+                    f"Art-Net受信エラー: {error}"
+                )
 
         finally:
+            self.running = False
             self.close_socket()
 
     def process_packet(
         self,
-        packet,
-        source,
-    ):
+        packet: bytes,
+        source: tuple[str, int],
+    ) -> None:
         """
         ArtDMXパケットを解析してDmxStateへ渡す。
         """
@@ -435,10 +470,16 @@ class ArtNetReceiver(threading.Thread):
             packet[16] << 8
         ) | packet[17]
 
+        if data_length == 0:
+            return
+
         data_length = min(
             data_length,
             DMX_CHANNEL_COUNT,
         )
+
+        if len(packet) < 18 + data_length:
+            return
 
         dmx_data = packet[
             18:18 + data_length
@@ -449,21 +490,24 @@ class ArtNetReceiver(threading.Thread):
             dmx_data,
         )
 
-    def stop(self):
+    def stop(self) -> None:
+        self._stop_event.set()
         self.running = False
         self.close_socket()
 
-    def close_socket(self):
-        if self.socket is None:
+    def close_socket(self) -> None:
+        with self._socket_lock:
+            sock = self.socket
+            self.socket = None
+
+        if sock is None:
             return
 
         try:
-            self.socket.close()
+            sock.close()
 
         except OSError:
             pass
-
-        self.socket = None
 
 
 # ============================================================
@@ -477,7 +521,7 @@ class FixturePlugin:
     """
 
     name: str
-    fixture_class: type
+    fixture_class: type[VirtualLightBase]
     module_name: str
     channel_count: int
     description: str
@@ -495,11 +539,11 @@ class FixtureLoader:
     照明として読み込まない。
     """
 
-    def __init__(self):
-        self.plugins = {}
-        self.errors = []
+    def __init__(self) -> None:
+        self.plugins: dict[str, FixturePlugin] = {}
+        self.errors: list[dict[str, str]] = []
 
-    def discover(self):
+    def discover(self) -> dict[str, FixturePlugin]:
         """
         fixtures内の照明を検索して登録する。
         """
@@ -546,9 +590,9 @@ class FixtureLoader:
 
     def register_module(
         self,
-        module,
-        module_name,
-    ):
+        module: Any,
+        module_name: str,
+    ) -> None:
         """
         モジュールに定義されたLightクラスを検証する。
         """
@@ -640,12 +684,12 @@ class FixtureWindow:
 
     def __init__(
         self,
-        application,
-        plugin,
-        universe,
-        address,
-        fixture_id,
-    ):
+        application: "DisplightApplication",
+        plugin: FixturePlugin,
+        universe: int,
+        address: int,
+        fixture_id: int,
+    ) -> None:
         self.application = application
         self.dmx_state = application.dmx_state
 
@@ -701,7 +745,7 @@ class FixtureWindow:
 
         self.refresh_fixture()
 
-    def create_widgets(self):
+    def create_widgets(self) -> None:
         self.notebook = ttk.Notebook(
             self.window
         )
@@ -750,7 +794,7 @@ class FixtureWindow:
             borderwidth=0,
         )
 
-    def create_settings_tab(self):
+    def create_settings_tab(self) -> None:
         form = ttk.Frame(
             self.settings_tab,
             padding=20,
@@ -896,50 +940,30 @@ class FixtureWindow:
             pady=(15, 5),
         )
 
-    def apply_settings(self):
-        try:
-            universe = int(
-                self.universe_variable.get()
-            )
-
-            address = int(
-                self.address_variable.get()
-            )
-
-        except ValueError:
-            messagebox.showerror(
-                "入力エラー",
-                "UniverseとStart addressは"
-                "整数で指定してください。",
-                parent=self.window,
-            )
-
-            return
-
-        if not 0 <= universe <= 32767:
-            messagebox.showerror(
-                "入力エラー",
-                "Universeは0～32767で"
-                "指定してください。",
-                parent=self.window,
-            )
-
-            return
-
-        if not self.application.validate_address(
-            address,
+    def apply_settings(self) -> None:
+        validated = self.application.parse_and_validate_dmx_settings(
+            self.universe_variable.get(),
+            self.address_variable.get(),
             self.plugin.channel_count,
             self.window,
-        ):
+        )
+
+        if validated is None:
             return
+
+        universe, address = validated
 
         self.universe = universe
         self.address = address
         self.error_reported = False
 
         self.application.refresh_fixture_list()
+        self.application.set_status(
+            f"{self.plugin.name} #{self.fixture_id} の設定を更新しました "
+            f"(Universe: {universe}, Address: {address})"
+        )
 
-    def refresh_fixture(self):
+    def refresh_fixture(self) -> None:
         if not self.running:
             return
 
@@ -989,8 +1013,8 @@ class FixtureWindow:
 
     def enter_fullscreen(
         self,
-        event=None,
-    ):
+        event: tk.Event | None = None,
+    ) -> None:
         if self.fullscreen:
             return
 
@@ -1009,8 +1033,8 @@ class FixtureWindow:
 
     def exit_fullscreen(
         self,
-        event=None,
-    ):
+        event: tk.Event | None = None,
+    ) -> None:
         if not self.fullscreen:
             return
 
@@ -1028,12 +1052,12 @@ class FixtureWindow:
             expand=True,
         )
 
-    def focus(self):
+    def focus(self) -> None:
         self.window.deiconify()
         self.window.lift()
         self.window.focus_force()
 
-    def close(self):
+    def close(self) -> None:
         if not self.running:
             return
 
@@ -1061,7 +1085,7 @@ class FixtureWindow:
 # ============================================================
 
 class DisplightApplication:
-    def __init__(self):
+    def __init__(self) -> None:
         self.root = tk.Tk()
 
         configure_dark_theme(
@@ -1089,10 +1113,11 @@ class DisplightApplication:
         self.dmx_state = DmxState()
 
         self.fixture_loader = FixtureLoader()
-        self.plugins = {}
+        self.plugins: dict[str, FixturePlugin] = {}
 
-        self.open_fixtures = []
+        self.open_fixtures: list[FixtureWindow] = []
         self.next_fixture_id = 1
+        self._last_monitor_render: tuple[int, str] | None = None
 
         self.status_variable = tk.StringVar(
             value="起動中..."
@@ -1110,7 +1135,7 @@ class DisplightApplication:
 
         self.refresh_monitor()
 
-    def create_widgets(self):
+    def create_widgets(self) -> None:
         self.notebook = ttk.Notebook(
             self.root
         )
@@ -1282,6 +1307,7 @@ class DisplightApplication:
             self.monitor_tab,
             font=("Consolas", 10),
             wrap="none",
+            state="disabled",
             background=DARK_SURFACE,
             foreground=DARK_FG,
             insertbackground=DARK_FG,
@@ -1446,7 +1472,7 @@ class DisplightApplication:
             pady=(15, 5),
         )
 
-    def reload_plugins(self):
+    def reload_plugins(self) -> None:
         """
         fixturesフォルダから照明を再検索する。
         """
@@ -1484,10 +1510,17 @@ class DisplightApplication:
             self.fixture_loader.errors
         )
 
+        open_notice = (
+            "（既に開いている照明には反映されません）"
+            if self.open_fixtures
+            else ""
+        )
+
         if error_count:
             self.set_status(
                 f"{len(names)}個の照明を読み込み、"
                 f"{error_count}個でエラーが発生しました。"
+                f"{open_notice}"
             )
 
             self.show_plugin_errors()
@@ -1495,7 +1528,7 @@ class DisplightApplication:
         else:
             self.set_status(
                 f"{len(names)}個の照明を"
-                "読み込みました。"
+                f"読み込みました。{open_notice}"
             )
 
     def show_plugin_errors(self):
@@ -1544,7 +1577,7 @@ class DisplightApplication:
             f"{description}"
         )
 
-    def add_fixture(self):
+    def add_fixture(self) -> None:
         fixture_name = (
             self.fixture_type_variable.get()
         )
@@ -1562,41 +1595,17 @@ class DisplightApplication:
 
             return
 
-        try:
-            universe = int(
-                self.add_universe_variable.get()
-            )
-
-            address = int(
-                self.add_address_variable.get()
-            )
-
-        except ValueError:
-            messagebox.showerror(
-                "入力エラー",
-                "UniverseとStart addressは"
-                "整数で指定してください。",
-                parent=self.root,
-            )
-
-            return
-
-        if not 0 <= universe <= 32767:
-            messagebox.showerror(
-                "入力エラー",
-                "Universeは0～32767で"
-                "指定してください。",
-                parent=self.root,
-            )
-
-            return
-
-        if not self.validate_address(
-            address,
+        validated = self.parse_and_validate_dmx_settings(
+            self.add_universe_variable.get(),
+            self.add_address_variable.get(),
             plugin.channel_count,
             self.root,
-        ):
+        )
+
+        if validated is None:
             return
+
+        universe, address = validated
 
         try:
             fixture_window = FixtureWindow(
@@ -1625,12 +1634,52 @@ class DisplightApplication:
 
         self.refresh_fixture_list()
 
+    def parse_and_validate_dmx_settings(
+        self,
+        universe_text: str,
+        address_text: str,
+        channel_count: int,
+        parent: tk.Misc,
+    ) -> tuple[int, int] | None:
+        try:
+            universe = int(universe_text.strip())
+            address = int(address_text.strip())
+
+        except ValueError:
+            messagebox.showerror(
+                "入力エラー",
+                "UniverseとStart addressは"
+                "整数で指定してください。",
+                parent=parent,
+            )
+
+            return None
+
+        if not 0 <= universe <= MAX_UNIVERSE:
+            messagebox.showerror(
+                "入力エラー",
+                f"Universeは0～{MAX_UNIVERSE}で"
+                "指定してください。",
+                parent=parent,
+            )
+
+            return None
+
+        if not self.validate_address(
+            address,
+            channel_count,
+            parent,
+        ):
+            return None
+
+        return universe, address
+
     def validate_address(
         self,
-        address,
-        channel_count,
-        parent,
-    ):
+        address: int,
+        channel_count: int,
+        parent: tk.Misc,
+    ) -> bool:
         if not 1 <= address <= DMX_CHANNEL_COUNT:
             messagebox.showerror(
                 "入力エラー",
@@ -1727,53 +1776,62 @@ class DisplightApplication:
         if self.root.winfo_exists():
             self.refresh_fixture_list()
 
-    def refresh_monitor(self):
-        try:
-            universe = int(
-                self.monitor_universe_variable.get()
+    def refresh_monitor(self) -> None:
+        if self.notebook.select() == str(self.monitor_tab):
+            try:
+                universe = int(
+                    self.monitor_universe_variable.get()
+                )
+
+            except ValueError:
+                universe = 0
+
+            universe = max(
+                0,
+                min(MAX_UNIVERSE, universe),
             )
 
-        except ValueError:
-            universe = 0
-
-        universe = max(
-            0,
-            min(32767, universe),
-        )
-
-        dmx_data = (
-            self.dmx_state.get_universe(
-                universe
-            )
-        )
-
-        lines = []
-
-        for offset in range(
-            0,
-            DMX_CHANNEL_COUNT,
-            16,
-        ):
-            values = " ".join(
-                f"{value:03d}"
-                for value in dmx_data[
-                    offset:offset + 16
-                ]
+            dmx_data = (
+                self.dmx_state.get_universe(
+                    universe
+                )
             )
 
-            lines.append(
-                f"{offset + 1:03d}: {values}"
-            )
+            lines = []
 
-        self.monitor_text.delete(
-            "1.0",
-            "end",
-        )
+            for offset in range(
+                0,
+                DMX_CHANNEL_COUNT,
+                16,
+            ):
+                values = " ".join(
+                    f"{value:03d}"
+                    for value in dmx_data[
+                        offset:offset + 16
+                    ]
+                )
 
-        self.monitor_text.insert(
-            "1.0",
-            "\n".join(lines),
-        )
+                lines.append(
+                    f"{offset + 1:03d}: {values}"
+                )
+
+            content = "\n".join(lines)
+            render_key = (universe, content)
+
+            if render_key != self._last_monitor_render:
+                y_top = self.monitor_text.yview()[0]
+                self.monitor_text.configure(state="normal")
+                self.monitor_text.delete(
+                    "1.0",
+                    "end",
+                )
+                self.monitor_text.insert(
+                    "1.0",
+                    content,
+                )
+                self.monitor_text.yview_moveto(y_top)
+                self.monitor_text.configure(state="disabled")
+                self._last_monitor_render = render_key
 
         self.root.after(
             MONITOR_UPDATE_INTERVAL_MS,
@@ -1782,16 +1840,16 @@ class DisplightApplication:
 
     def set_status(
         self,
-        text,
-    ):
+        text: str,
+    ) -> None:
         self.status_variable.set(
             text
         )
 
     def set_status_threadsafe(
         self,
-        text,
-    ):
+        text: str,
+    ) -> None:
         try:
             self.root.after(
                 0,
@@ -1799,10 +1857,10 @@ class DisplightApplication:
                 text,
             )
 
-        except RuntimeError:
+        except (RuntimeError, tk.TclError):
             pass
 
-    def close(self):
+    def close(self) -> None:
         self.artnet_receiver.stop()
 
         for fixture_window in list(
@@ -1825,7 +1883,7 @@ class DisplightApplication:
         self.open_fixtures.clear()
         self.root.destroy()
 
-    def run(self):
+    def run(self) -> None:
         self.root.mainloop()
 
 
@@ -1833,7 +1891,7 @@ class DisplightApplication:
 # 起動関数
 # ============================================================
 
-def main():
+def main() -> None:
     application = DisplightApplication()
     application.run()
 

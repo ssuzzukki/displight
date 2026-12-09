@@ -1,3 +1,5 @@
+import tkinter as tk
+
 from ._base import VirtualLightBase
 
 
@@ -11,20 +13,20 @@ class Light(VirtualLightBase):
     """
 
     # Addタブに表示される名前
-    LIGHT_NAME = "RGB Template"
+    LIGHT_NAME: str = "RGB Template"
 
     # 使用するDMXチャンネル数
-    CHANNEL_COUNT = 3
+    CHANNEL_COUNT: int = 3
 
     # Addタブと照明のSettingsタブに表示される説明
-    DESCRIPTION = (
+    DESCRIPTION: str = (
         "仮想照明プラグインのひな型です。\n"
         "CH1: Red\n"
         "CH2: Green\n"
         "CH3: Blue"
     )
 
-    def __init__(self):
+    def __init__(self) -> None:
         """
         照明固有の状態を初期化する。
 
@@ -32,9 +34,9 @@ class Light(VirtualLightBase):
         """
         super().__init__()
 
-        self.last_color = None
+        self._last_render_state: dict[tk.Canvas, tuple[str, int, int]] = {}
 
-    def on_create(self, canvas):
+    def on_create(self, canvas: tk.Canvas) -> None:
         """
         照明ウィンドウ生成時に1回だけ呼ばれる。
 
@@ -46,9 +48,9 @@ class Light(VirtualLightBase):
 
     def process_channels(
         self,
-        data,
-        canvas,
-    ):
+        data: list[int],
+        canvas: tk.Canvas,
+    ) -> None:
         """
         DMXデータを基に照明を描画する。
 
@@ -80,6 +82,11 @@ class Light(VirtualLightBase):
             canvas.winfo_height(),
         )
 
+        render_state = (color, width, height)
+
+        if self._last_render_state.get(canvas) == render_state:
+            return
+
         canvas.delete("all")
 
         # 照明の出力色を画面全体へ表示する
@@ -92,14 +99,13 @@ class Light(VirtualLightBase):
             outline="",
         )
 
-        self.last_color = color
+        self._last_render_state[canvas] = render_state
 
-
-    def on_close(self):
+    def on_close(self) -> None:
         """
         照明ウィンドウを閉じるときに呼ばれる。
 
         タイマーや外部リソースを使う照明では、
         ここで終了処理を行う。
         """
-        self.last_color = None
+        self._last_render_state.clear()

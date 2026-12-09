@@ -1,0 +1,19 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build / PyInstaller
+build/
+dist/
+*.spec
+
+# OS / Editor
+.DS_Store
+Thumbs.db

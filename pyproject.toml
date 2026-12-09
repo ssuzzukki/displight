@@ -1,7 +1,7 @@
 [project]
 name = "displight"
 version = "0.1.0"
-description = "Add your description here"
+description = "Art-Netでウィンドウの色を制御しディスプレイを照明として使うアプリケーション"
 readme = "README.md"
 authors = [
     { name = "ssuzzukki", email = "yuga.3kan@gmail.com" }
