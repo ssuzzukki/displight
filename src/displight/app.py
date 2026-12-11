@@ -1,7 +1,9 @@
+import ctypes
 import importlib
 import inspect
 import pkgutil
 import socket
+import sys
 import threading
 import traceback
 import tkinter as tk
@@ -10,6 +12,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from tkinter import messagebox, ttk
 from typing import Any
+
+if sys.platform == "win32":
+    from ctypes import wintypes
 
 from . import fixtures
 from .fixtures._base import VirtualLightBase
@@ -25,6 +30,174 @@ MAX_UNIVERSE = 32767
 
 MONITOR_UPDATE_INTERVAL_MS = 200
 FIXTURE_UPDATE_INTERVAL_MS = 16
+
+
+# ============================================================
+# ディスプレイ検出・移動補助
+# ============================================================
+
+@dataclass(frozen=True)
+class DisplayInfo:
+    """
+    接続されているディスプレイ情報。
+    """
+
+    index: int
+    device_name: str
+    left: int
+    top: int
+    right: int
+    bottom: int
+    is_primary: bool
+
+    @property
+    def width(self) -> int:
+        return max(1, self.right - self.left)
+
+    @property
+    def height(self) -> int:
+        return max(1, self.bottom - self.top)
+
+    @property
+    def label(self) -> str:
+        primary_suffix = " (Primary)" if self.is_primary else ""
+        return (
+            f"Display {self.index}{primary_suffix} "
+            f"({self.width}x{self.height})"
+        )
+
+
+def get_displays(root: tk.Misc | None = None) -> list[DisplayInfo]:
+    """
+    利用可能なディスプレイ一覧を返す。
+    """
+    displays: list[DisplayInfo] = []
+
+    if sys.platform == "win32":
+        displays = _get_windows_displays()
+
+    if not displays:
+        screen_width = root.winfo_screenwidth() if root is not None else 1920
+        screen_height = root.winfo_screenheight() if root is not None else 1080
+        displays = [
+            DisplayInfo(
+                index=1,
+                device_name="Primary",
+                left=0,
+                top=0,
+                right=max(1, screen_width),
+                bottom=max(1, screen_height),
+                is_primary=True,
+            )
+        ]
+
+    return displays
+
+
+def _get_windows_displays() -> list[DisplayInfo]:
+    """
+    Win32 APIで接続中のモニター一覧を取得する。
+    """
+    MONITORINFOF_PRIMARY = 0x00000001
+
+    class _MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+            ("szDevice", wintypes.WCHAR * 32),
+        ]
+
+    user32 = ctypes.windll.user32
+    raw_monitors: list[tuple[bool, int, int, int, int, str]] = []
+
+    enum_proc = ctypes.WINFUNCTYPE(
+        wintypes.BOOL,
+        wintypes.HMONITOR,
+        wintypes.HDC,
+        ctypes.POINTER(wintypes.RECT),
+        wintypes.LPARAM,
+    )
+
+    def _callback(
+        hmonitor: Any,
+        hdc: Any,
+        lprect: Any,
+        lparam: Any,
+    ) -> int:
+        info = _MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        if user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
+            rect = info.rcMonitor
+            is_primary = bool(info.dwFlags & MONITORINFOF_PRIMARY)
+            raw_monitors.append(
+                (
+                    is_primary,
+                    int(rect.left),
+                    int(rect.top),
+                    int(rect.right),
+                    int(rect.bottom),
+                    str(info.szDevice),
+                )
+            )
+        return 1
+
+    callback_fn = enum_proc(_callback)
+    user32.EnumDisplayMonitors(None, None, callback_fn, 0)
+
+    # Primaryを先頭にし、残りは左→右・上→下の順で並べる
+    raw_monitors.sort(key=lambda item: (not item[0], item[1], item[2]))
+
+    return [
+        DisplayInfo(
+            index=index,
+            device_name=device_name,
+            left=left,
+            top=top,
+            right=right,
+            bottom=bottom,
+            is_primary=is_primary,
+        )
+        for index, (is_primary, left, top, right, bottom, device_name) in enumerate(
+            raw_monitors,
+            start=1,
+        )
+    ]
+
+
+def _move_window_to_position(
+    window: tk.Toplevel,
+    x: int,
+    y: int,
+) -> None:
+    """
+    ウィンドウを指定座標へ移動する（負の仮想画面座標にも対応）。
+    """
+    window.update_idletasks()
+
+    if sys.platform == "win32":
+        SWP_NOSIZE = 0x0001
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        try:
+            hwnd = int(window.frame(), 16)
+            ctypes.windll.user32.SetWindowPos(
+                hwnd,
+                0,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            window.update_idletasks()
+            return
+        except Exception:
+            pass
+
+    window.geometry(f"+{x}+{y}")
+    window.update_idletasks()
 
 # ============================================================
 # ダークテーマ
@@ -701,6 +874,7 @@ class FixtureWindow:
 
         self.running = True
         self.fullscreen = False
+        self.fullscreen_display_name = ""
         self.error_reported = False
 
         # 照明プラグインのインスタンス。
@@ -1014,11 +1188,13 @@ class FixtureWindow:
     def enter_fullscreen(
         self,
         event: tk.Event | None = None,
+        display_name: str = "",
     ) -> None:
         if self.fullscreen:
             return
 
         self.fullscreen = True
+        self.fullscreen_display_name = display_name
         self.notebook.pack_forget()
 
         self.fullscreen_canvas.pack(
@@ -1030,6 +1206,30 @@ class FixtureWindow:
             "-fullscreen",
             True,
         )
+        self.window.lift()
+        self.application.refresh_fixture_list()
+
+    def enter_fullscreen_on_display(
+        self,
+        display: DisplayInfo,
+    ) -> None:
+        """
+        指定ディスプレイへウィンドウを移動してから全画面表示にする。
+        """
+        self.window.deiconify()
+
+        if self.fullscreen:
+            self.exit_fullscreen()
+
+        self.window.update_idletasks()
+        window_width = max(320, self.window.winfo_width())
+        window_height = max(240, self.window.winfo_height())
+
+        target_x = display.left + max(0, (display.width - window_width) // 2)
+        target_y = display.top + max(0, (display.height - window_height) // 2)
+
+        _move_window_to_position(self.window, target_x, target_y)
+        self.enter_fullscreen(display_name=f"Display {display.index}")
 
     def exit_fullscreen(
         self,
@@ -1039,6 +1239,7 @@ class FixtureWindow:
             return
 
         self.fullscreen = False
+        self.fullscreen_display_name = ""
 
         self.window.attributes(
             "-fullscreen",
@@ -1051,6 +1252,7 @@ class FixtureWindow:
             fill="both",
             expand=True,
         )
+        self.application.refresh_fixture_list()
 
     def focus(self) -> None:
         self.window.deiconify()
@@ -1117,6 +1319,7 @@ class DisplightApplication:
 
         self.open_fixtures: list[FixtureWindow] = []
         self.next_fixture_id = 1
+        self._displays: list[DisplayInfo] = []
         self._last_monitor_render: tuple[int, str] | None = None
 
         self.status_variable = tk.StringVar(
@@ -1124,6 +1327,7 @@ class DisplightApplication:
         )
 
         self.create_widgets()
+        self.refresh_displays()
         self.reload_plugins()
 
         self.artnet_receiver = ArtNetReceiver(
@@ -1176,6 +1380,11 @@ class DisplightApplication:
         self.create_monitor_tab()
         self.create_add_tab()
 
+        self.notebook.bind(
+            "<<NotebookTabChanged>>",
+            self.on_tab_changed,
+        )
+
         ttk.Label(
             self.root,
             textvariable=self.status_variable,
@@ -1193,6 +1402,7 @@ class DisplightApplication:
             "universe",
             "address",
             "channels",
+            "screen",
         )
 
         self.fixture_tree = ttk.Treeview(
@@ -1207,14 +1417,16 @@ class DisplightApplication:
             "universe": "Universe",
             "address": "Address",
             "channels": "Channels",
+            "screen": "Screen",
         }
 
         widths = {
             "id": 60,
-            "type": 230,
-            "universe": 100,
-            "address": 100,
-            "channels": 100,
+            "type": 210,
+            "universe": 90,
+            "address": 90,
+            "channels": 90,
+            "screen": 170,
         }
 
         for column in columns:
@@ -1250,7 +1462,7 @@ class DisplightApplication:
         button_frame.pack(
             fill="x",
             padx=10,
-            pady=(5, 10),
+            pady=(5, 4),
         )
 
         ttk.Button(
@@ -1266,6 +1478,64 @@ class DisplightApplication:
             button_frame,
             text="Remove",
             command=self.remove_selected_fixture,
+        ).pack(
+            side="left",
+        )
+
+        display_frame = ttk.Frame(
+            self.fixtures_tab
+        )
+
+        display_frame.pack(
+            fill="x",
+            padx=10,
+            pady=(4, 10),
+        )
+
+        ttk.Label(
+            display_frame,
+            text="Display",
+        ).pack(
+            side="left",
+            padx=(0, 6),
+        )
+
+        self.display_variable = tk.StringVar()
+
+        self.display_combobox = ttk.Combobox(
+            display_frame,
+            textvariable=self.display_variable,
+            state="readonly",
+            width=30,
+        )
+
+        self.display_combobox.pack(
+            side="left",
+            padx=(0, 6),
+        )
+
+        ttk.Button(
+            display_frame,
+            text="Refresh",
+            command=self.refresh_displays,
+        ).pack(
+            side="left",
+            padx=(0, 8),
+        )
+
+        ttk.Button(
+            display_frame,
+            text="Fullscreen",
+            command=self.fullscreen_selected_fixture,
+        ).pack(
+            side="left",
+            padx=(0, 5),
+        )
+
+        ttk.Button(
+            display_frame,
+            text="Exit Fullscreen",
+            command=self.exit_fullscreen_selected_fixture,
         ).pack(
             side="left",
         )
@@ -1710,11 +1980,23 @@ class DisplightApplication:
 
         return True
 
-    def refresh_fixture_list(self):
+    def refresh_fixture_list(self) -> None:
+        selected_ids = self.fixture_tree.selection()
+
         for item in self.fixture_tree.get_children():
             self.fixture_tree.delete(item)
 
         for fixture_window in self.open_fixtures:
+            if fixture_window.fullscreen:
+                if fixture_window.fullscreen_display_name:
+                    screen_text = (
+                        f"Fullscreen ({fixture_window.fullscreen_display_name})"
+                    )
+                else:
+                    screen_text = "Fullscreen"
+            else:
+                screen_text = "Window"
+
             self.fixture_tree.insert(
                 "",
                 "end",
@@ -1727,10 +2009,43 @@ class DisplightApplication:
                     fixture_window.universe,
                     fixture_window.address,
                     fixture_window.plugin.channel_count,
+                    screen_text,
                 ),
             )
 
-    def get_selected_fixture(self):
+        restorable_ids = [
+            item_id
+            for item_id in selected_ids
+            if self.fixture_tree.exists(item_id)
+        ]
+        if restorable_ids:
+            self.fixture_tree.selection_set(restorable_ids)
+
+    def on_tab_changed(self, event: tk.Event | None = None) -> None:
+        if self.notebook.select() == str(self.fixtures_tab):
+            self.refresh_displays()
+
+    def refresh_displays(self) -> None:
+        self._displays = get_displays(self.root)
+        labels = [display.label for display in self._displays]
+        self.display_combobox["values"] = labels
+
+        current = self.display_variable.get()
+        if current not in labels:
+            self.display_variable.set(labels[0] if labels else "")
+
+    def get_selected_display(self) -> DisplayInfo | None:
+        if not self._displays:
+            self.refresh_displays()
+
+        selected_label = self.display_variable.get()
+        for display in self._displays:
+            if display.label == selected_label:
+                return display
+
+        return self._displays[0] if self._displays else None
+
+    def get_selected_fixture(self) -> FixtureWindow | None:
         selection = (
             self.fixture_tree.selection()
         )
@@ -1748,7 +2063,7 @@ class DisplightApplication:
 
         return None
 
-    def open_selected_fixture(self):
+    def open_selected_fixture(self) -> None:
         fixture_window = (
             self.get_selected_fixture()
         )
@@ -1756,7 +2071,49 @@ class DisplightApplication:
         if fixture_window is not None:
             fixture_window.focus()
 
-    def remove_selected_fixture(self):
+    def fullscreen_selected_fixture(self) -> None:
+        fixture_window = self.get_selected_fixture()
+        if fixture_window is None:
+            messagebox.showinfo(
+                "未選択",
+                "Fixtures一覧から灯体を選択してください。",
+                parent=self.root,
+            )
+            return
+
+        self.refresh_displays()
+        display = self.get_selected_display()
+        if display is None:
+            messagebox.showerror(
+                "ディスプレイエラー",
+                "利用可能なディスプレイが見つかりません。",
+                parent=self.root,
+            )
+            return
+
+        fixture_window.enter_fullscreen_on_display(display)
+        self.set_status(
+            f"{fixture_window.plugin.name} #{fixture_window.fixture_id} を "
+            f"{display.label} で全画面表示にしました。"
+        )
+
+    def exit_fullscreen_selected_fixture(self) -> None:
+        fixture_window = self.get_selected_fixture()
+        if fixture_window is None:
+            messagebox.showinfo(
+                "未選択",
+                "Fixtures一覧から灯体を選択してください。",
+                parent=self.root,
+            )
+            return
+
+        fixture_window.exit_fullscreen()
+        self.set_status(
+            f"{fixture_window.plugin.name} #{fixture_window.fixture_id} の"
+            "全画面表示を解除しました。"
+        )
+
+    def remove_selected_fixture(self) -> None:
         fixture_window = (
             self.get_selected_fixture()
         )
